@@ -1388,7 +1388,15 @@ impl Workspaces {
     }
 
     pub fn active_num(&self, output: &Output) -> (Option<usize>, usize) {
-        let set = self.sets.get(output).or(self.backup_set.as_ref()).unwrap();
+        // An output's render thread can still be finishing a frame (presentation feedback)
+        // after the output was removed from the workspace sets, e.g. when several outputs
+        // are disabled in quick succession. Unwrapping here took the whole session down
+        // (2026-12-02, thread 'surface-DP-2'). Callers only use the number as a namespace
+        // or index for that output, so workspace 0 is harmless for an output that is gone.
+        let Some(set) = self.sets.get(output).or(self.backup_set.as_ref()) else {
+            tracing::warn!(output = output.name(), "active_num on an output without a workspace set");
+            return (None, 0);
+        };
         (set.previously_active.map(|(idx, _)| idx), set.active)
     }
 
