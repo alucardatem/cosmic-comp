@@ -972,7 +972,23 @@ impl Workspaces {
             // TODO: Heuristic which output to move to.
             // It is supposed to be the *most* internal, we just pick the first one for now
             // and hope enumeration order works in our favor.
-            let new_output = self.sets.get_index(0).map(|(o, _)| o.clone());
+            //
+            // xr-cosmic: prefer an XR virtual output, and never the AR glasses' own output
+            // (xr-desktop draws the whole band full-screen on it). With every physical screen
+            // removed, "first in the list" was the glasses, and all windows plus the pointer
+            // landed on top of the band (2026-12-02).
+            let is_glasses = |o: &Output| {
+                let p = o.physical_properties();
+                let id = format!("{} {}", p.make, p.model).to_lowercase();
+                ["nreal", "xreal", "viture", "rokid", "rayneo"].iter().any(|k| id.contains(k))
+            };
+            let new_output = self
+                .sets
+                .keys()
+                .find(|o| o.name().starts_with("XR-"))
+                .or_else(|| self.sets.keys().find(|o| !is_glasses(o)))
+                .or_else(|| self.sets.get_index(0).map(|(o, _)| o))
+                .cloned();
             if let Some(new_output) = new_output {
                 for seat in seats {
                     if &seat.active_output() == output {
