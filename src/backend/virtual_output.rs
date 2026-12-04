@@ -21,6 +21,7 @@
 //!   frame produced damage. An idle compositor pays nothing: no busy loop.
 //! - No persistence, no UI, no networking. Exactly one virtual output per backend.
 
+use cosmic_comp_config::output::comp::TransientOutputKey;
 use std::{
     cell::RefCell,
     sync::Mutex,
@@ -227,6 +228,25 @@ fn read_env_specs() -> Vec<VirtualMode> {
         .collect()
 }
 
+/// What a client asked for when creating an output (ext-transient-output): who it is
+/// (app id), which sink it is for (sink tag), a description and a scale.
+#[derive(Debug, Clone, Default)]
+pub struct VirtualIdentity {
+    pub app_id: Option<String>,
+    pub sink_tag: Option<String>,
+    pub description: Option<String>,
+    pub scale: Option<f64>,
+}
+
+/// Configuration key of a transient output (app id + sink tag), kept on the `Output` so
+/// stored configuration can be found for it (see `CompOutputInfo`).
+struct TransientKey(TransientOutputKey);
+
+/// The app id + sink tag a client gave a transient output, when it gave both.
+pub fn transient_key(output: &Output) -> Option<TransientOutputKey> {
+    output.user_data().get::<TransientKey>().map(|k| k.0.clone())
+}
+
 pub struct VirtualOutputState {
     pub output: Output,
     damage_tracker: OutputDamageTracker,
@@ -261,14 +281,17 @@ impl VirtualOutputState {
         name: String,
         position: (i32, i32),
         spec: VirtualMode,
+        ident: Option<&VirtualIdentity>,
     ) -> Result<Self> {
+        let ident = ident.cloned().unwrap_or_default();
+        let scale = ident.scale.filter(|s| (0.5..=4.0).contains(s)).unwrap_or(1.0);
         let output = Output::new(
             name.clone(),
             PhysicalProperties {
                 size: (0, 0).into(),
                 subpixel: Subpixel::Unknown,
                 make: "COSMIC".to_string(),
-                model: name.clone(),
+                model: ident.description.clone().unwrap_or_else(|| name.clone()),
                 serial_number: "software".to_string(),
             },
         );
@@ -281,7 +304,7 @@ impl VirtualOutputState {
         output.change_current_state(
             Some(smithay_mode),
             Some(Transform::Normal),
-            Some(Scale::Fractional(1.0)),
+            Some(Scale::Fractional(scale)),
             Some(position.into()),
         );
         // `OutputConfig::default()` is enabled at scale 1.0, so the output joins
@@ -290,11 +313,17 @@ impl VirtualOutputState {
             RefCell::new(OutputConfig {
                 mode: ((spec.width, spec.height), None),
                 position: (position.0 as u32, position.1 as u32),
+                scale,
                 ..Default::default()
             })
         });
 
         output.user_data().insert_if_missing(|| VirtualOutputMarker);
+        if let (Some(app_id), Some(sink_tag)) = (ident.app_id.clone(), ident.sink_tag.clone()) {
+            output
+                .user_data()
+                .insert_if_missing(|| TransientKey(TransientOutputKey { app_id, sink_tag }));
+        }
 
         let damage_tracker = OutputDamageTracker::from_output(&output);
         info!(
@@ -775,7 +804,7 @@ impl WinitState {
         let anchor_loc = self.output.current_location();
         let mut x = anchor_loc.x + self.output.current_mode().map(|m| m.size.w).unwrap_or(800);
         for spec in read_env_specs() {
-            self.create_virtual_output(common, spec, None, (x, anchor_loc.y))?;
+            self.create_virtual_output(common, spec, None, (x, anchor_loc.y), None)?;
             x += spec.width;
         }
         Ok(())
@@ -790,9 +819,10 @@ impl WinitState {
         spec: VirtualMode,
         name_hint: Option<&str>,
         position: (i32, i32),
+        ident: Option<&VirtualIdentity>,
     ) -> Result<Output> {
         let name = allocate_name(common, name_hint);
-        let virt = VirtualOutputState::create(common, name, position, spec)?;
+        let virt = VirtualOutputState::create(common, name, position, spec, ident)?;
         let output = virt.output.clone();
         self.virtual_outputs.push(virt);
         // Kick the first frame; the timer chain sustains itself while damage flows.
@@ -899,7 +929,7 @@ impl KmsState {
         // rather than stacking every one at the origin on top of the panel.
         for spec in read_env_specs() {
             let position = position_right_of_existing(common);
-            self.create_virtual_output(common, spec, None, position)?;
+            self.create_virtual_output(common, spec, None, position, None)?;
         }
         Ok(())
     }
@@ -911,9 +941,10 @@ impl KmsState {
         spec: VirtualMode,
         name_hint: Option<&str>,
         position: (i32, i32),
+        ident: Option<&VirtualIdentity>,
     ) -> Result<Output> {
         let name = allocate_name(common, name_hint);
-        let virt = VirtualOutputState::create(common, name, position, spec)?;
+        let virt = VirtualOutputState::create(common, name, position, spec, ident)?;
         let output = virt.output.clone();
         self.virtual_outputs.push(virt);
         self.schedule_virtual_render(&output);

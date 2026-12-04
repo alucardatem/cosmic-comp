@@ -26,7 +26,7 @@ use crate::{
             session_lock_layer::SessionLockLayerState,
             toplevel_info::ToplevelInfoState,
             toplevel_management::{ManagementCapabilities, ToplevelManagementState},
-            virtual_output::VirtualOutputManagerState,
+            transient_output::TransientOutputManagerState,
             workspace::{WorkspaceState, WorkspaceUpdateGuard},
         },
     },
@@ -285,7 +285,7 @@ pub struct Common {
     pub output_state: OutputManagerState,
     pub output_configuration_state: OutputConfigurationState<State>,
     pub output_power_state: OutputPowerState,
-    pub virtual_output_state: VirtualOutputManagerState,
+    pub transient_output_state: TransientOutputManagerState,
     pub presentation_state: PresentationState,
     pub primary_selection_state: PrimarySelectionState,
     pub ext_data_control_state: ExtDataControlState,
@@ -684,8 +684,8 @@ impl State {
             OutputConfigurationState::new(dh, handle.clone(), client_not_sandboxed);
         let output_power_state = OutputPowerState::new::<Self, _>(dh, client_not_sandboxed);
         // Creating outputs is as privileged as configuring them: same filter.
-        let virtual_output_state =
-            VirtualOutputManagerState::new::<Self, _>(dh, client_not_sandboxed);
+        let transient_output_state =
+            TransientOutputManagerState::new::<Self, _>(dh, client_not_sandboxed);
         let overlap_notify_state =
             OverlapNotifyState::new::<Self, _>(dh, client_has_no_security_context);
         let presentation_state = PresentationState::new::<Self>(dh, clock.id() as u32);
@@ -819,7 +819,7 @@ impl State {
                 output_state,
                 output_configuration_state,
                 output_power_state,
-                virtual_output_state,
+                transient_output_state,
                 overlap_notify_state,
                 presentation_state,
                 primary_selection_state,
