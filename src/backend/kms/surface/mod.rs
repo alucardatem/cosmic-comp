@@ -367,7 +367,11 @@ impl Surface {
             egl,
             sync: tx,
         });
-        let _ = rx.recv();
+        // Same deadlock risk as remove_node (caller holds every device lock): don't wait
+        // forever; the queued command is handled once the surface thread gets the lock.
+        if rx.recv_timeout(std::time::Duration::from_millis(500)).is_err() {
+            tracing::warn!(?node, "surface thread did not confirm node addition in time; continuing");
+        }
     }
 
     pub fn remove_node(&mut self, node: DrmNode) {
@@ -379,7 +383,16 @@ impl Surface {
             .send(ThreadCommand::NodeRemoved { node, sync: tx });
         // Block so we can be sure the file descriptor is closed
         // (which is relevant for the udev device_removed callback).
-        let _ = rx.recv();
+        //
+        // But not forever: the caller (apply_config_for_outputs via KmsGuard) holds every
+        // device lock, and a surface thread that is mid-redraw needs one of those locks
+        // (DrmOutput::with_compositor) before it can read this command. Waiting without a
+        // limit deadlocked the compositor (2026-12-02: a layout change right after a
+        // DisplayLink output was powered off left its GPU unused). After the timeout the
+        // caller releases the locks and the thread handles NodeRemoved on its next pass.
+        if rx.recv_timeout(std::time::Duration::from_millis(500)).is_err() {
+            tracing::warn!(?node, "surface thread did not confirm node removal in time; continuing");
+        }
     }
 
     pub fn on_vblank(&self, metadata: Option<DrmEventMetadata>) {
