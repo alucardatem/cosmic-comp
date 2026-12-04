@@ -1027,6 +1027,8 @@ impl InnerDevice {
             }
         };
 
+        let non_desktop = non_desktop || forced_non_desktop(&output);
+
         if non_desktop {
             if let Some(crtc) = maybe_crtc {
                 self.leased_connectors.push((conn, crtc));
@@ -1468,4 +1470,21 @@ mod test {
             assert_eq!(scale(iface, 0.0, 3840, 2160), 200);
         }
     }
+}
+
+/// Displays to treat as non-desktop (head-mounted) although the kernel does not flag them,
+/// e.g. AR glasses missing from the kernel's EDID quirk list. `COSMIC_NON_DESKTOP` is a
+/// comma-separated list; an entry matches the connector name (`DP-1`) or, case-insensitively,
+/// the start of "make model" (`Nreal Air 2`). Such a display stays out of the desktop and is
+/// offered for DRM leasing, like a VR headset.
+fn forced_non_desktop(output: &Output) -> bool {
+    let Ok(list) = std::env::var("COSMIC_NON_DESKTOP") else {
+        return false;
+    };
+    let physical = output.physical_properties();
+    let ident = format!("{} {}", physical.make, physical.model).to_lowercase();
+    let name = output.name();
+    list.split(',').map(str::trim).filter(|e| !e.is_empty()).any(|e| {
+        e == name || ident.starts_with(&e.to_lowercase())
+    })
 }
