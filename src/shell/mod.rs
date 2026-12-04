@@ -946,26 +946,45 @@ impl Workspaces {
                 }
             }
 
-            // TODO: Heuristic which output to move to.
-            // It is supposed to be the *most* internal, we just pick the first one for now
-            // and hope enumeration order works in our favor.
-            //
-            // xr-cosmic: prefer an XR virtual output, and never the AR glasses' own output
-            // (xr-desktop draws the whole band full-screen on it). With every physical screen
-            // removed, "first in the list" was the glasses, and all windows plus the pointer
-            // landed on top of the band (2026-12-02).
-            let is_glasses = |o: &Output| {
-                let p = o.physical_properties();
-                let id = format!("{} {}", p.make, p.model).to_lowercase();
-                ["nreal", "xreal", "viture", "rokid", "rayneo"].iter().any(|k| id.contains(k))
+            // Move everything to the remaining output nearest to the removed one, preferring
+            // the same kind: a virtual output's windows go to the nearest virtual output
+            // (another screen of the same row in a headset), a physical one's to the nearest
+            // physical monitor, and only otherwise to the nearest output of any kind. A
+            // neighbour sharing an edge comes first, so windows stay where the user was
+            // looking instead of jumping to whichever output happens to be listed first.
+            // When every virtual output goes (a headset disconnected), each one's workspaces
+            // move along to the next and finally to the nearest physical screen; they return
+            // to their own outputs when those come back (workspace output preference).
+            let is_virtual = |o: &Output| crate::backend::virtual_output::is_virtual_output(o);
+            let removed_virtual = is_virtual(output);
+            let removed = output.geometry();
+            let gap = |o: &Output| {
+                let g = o.geometry();
+                let dx = (g.loc.x - (removed.loc.x + removed.size.w))
+                    .max(removed.loc.x - (g.loc.x + g.size.w))
+                    .max(0) as i64;
+                let dy = (g.loc.y - (removed.loc.y + removed.size.h))
+                    .max(removed.loc.y - (g.loc.y + g.size.h))
+                    .max(0) as i64;
+                dx * dx + dy * dy
             };
-            let new_output = self
-                .sets
-                .keys()
-                .find(|o| o.name().starts_with("XR-"))
-                .or_else(|| self.sets.keys().find(|o| !is_glasses(o)))
-                .or_else(|| self.sets.get_index(0).map(|(o, _)| o))
-                .cloned();
+            // Among equally near outputs (all touching), the one sharing the longest edge.
+            let shared = |o: &Output| {
+                let g = o.geometry();
+                let x = (g.loc.x + g.size.w).min(removed.loc.x + removed.size.w)
+                    - g.loc.x.max(removed.loc.x);
+                let y = (g.loc.y + g.size.h).min(removed.loc.y + removed.size.h)
+                    - g.loc.y.max(removed.loc.y);
+                x.max(y).max(0) as i64
+            };
+            let nearest = |same_kind: bool| {
+                self.sets
+                    .keys()
+                    .filter(|o| !same_kind || is_virtual(o) == removed_virtual)
+                    .min_by_key(|o| (gap(o), -shared(o)))
+                    .cloned()
+            };
+            let new_output = nearest(true).or_else(|| nearest(false));
             if let Some(new_output) = new_output {
                 for seat in seats {
                     if &seat.active_output() == output {
@@ -991,10 +1010,19 @@ impl Workspaces {
                         workspace.refresh();
                         new_set.workspaces.push(workspace);
 
-                        // If workspace was active, and the new set's active workspace is empty, make this workspace
-                        // active on the new set. Instead of leaving an empty workspace active, and a previously active
-                        // workspace hidden.
-                        if i == set.active && new_set.workspaces[new_set.active].is_empty() {
+                        // If the workspace was active, and the new set's active workspace is
+                        // empty, make this workspace active on the new set, instead of leaving
+                        // an empty workspace active and a previously active one hidden. With
+                        // separate workspaces per output, also when it has windows, so they
+                        // stay in view and can be found. Not when workspaces span outputs:
+                        // there every output shows the same workspace number, and switching
+                        // only this one put it out of step with the others.
+                        let moved_has_windows = !new_set.workspaces.last().unwrap().is_empty();
+                        let output_bound = self.mode == WorkspaceMode::OutputBound;
+                        if i == set.active
+                            && ((output_bound && moved_has_windows)
+                                || new_set.workspaces[new_set.active].is_empty())
+                        {
                             workspace_state.remove_workspace_state(
                                 &new_set.workspaces[new_set.active].handle,
                                 WState::Active,
