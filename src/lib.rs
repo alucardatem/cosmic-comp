@@ -187,6 +187,8 @@ pub fn run(hooks: crate::hooks::Hooks) -> Result<(), Box<dyn Error>> {
     // Set up the libei sender side before the backend spawns Xwayland.
     let ei_sender = libei::setup_ei(&event_loop.handle());
     state.common.dbus_state.set_ei_sender(ei_sender);
+    let vo_sender = backend::kms::virtual_output::setup_virtual_outputs_channel(&event_loop.handle());
+    state.common.dbus_state.set_virtual_output_sender(vo_sender);
 
     // init backend
     backend::init_backend_auto(&display, &mut event_loop, &mut state)?;
@@ -271,6 +273,7 @@ pub fn run(hooks: crate::hooks::Hooks) -> Result<(), Box<dyn Error>> {
                 surface.drop_and_join();
             }
         }
+        kms.virtual_outputs.clear();
     }
 
     // drop eventloop & state before logger

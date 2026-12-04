@@ -20,6 +20,7 @@ pub mod ei;
 pub mod logind;
 mod name_owners;
 mod power;
+pub mod virtual_output;
 
 #[derive(Clone, Debug)]
 pub struct DBusState(Rc<DBusStateInner>);
@@ -33,6 +34,8 @@ struct DBusStateInner {
     a11y_keyboard_monitor: RefCell<Option<a11y_keyboard_monitor::A11yKeyboardMonitorState>>,
     ei_state: RefCell<Option<ei::EiState>>,
     ei_sender: Arc<Mutex<Option<calloop::channel::Sender<crate::libei::EiRequest>>>>,
+    virtual_output_state: RefCell<Option<virtual_output::VirtualOutputDbusState>>,
+    virtual_output_sender: virtual_output::VirtualOutputSender,
 }
 
 impl DBusState {
@@ -48,6 +51,8 @@ impl DBusState {
             a11y_keyboard_monitor: RefCell::new(None),
             ei_state: RefCell::new(None),
             ei_sender: Arc::new(Mutex::new(None)),
+            virtual_output_state: RefCell::new(None),
+            virtual_output_sender: Arc::new(Mutex::new(None)),
         }));
         evlh.insert_source(source, |_, _, _| {}).unwrap();
         let state_clone = state.clone();
@@ -79,6 +84,13 @@ impl DBusState {
         *self.0.ei_sender.lock().unwrap() = Some(sender);
     }
 
+    pub fn set_virtual_output_sender(
+        &self,
+        sender: calloop::channel::Sender<virtual_output::VirtualOutputRequest>,
+    ) {
+        *self.0.virtual_output_sender.lock().unwrap() = Some(sender);
+    }
+
     // TODO Lazy async init when we don't have anything blocking main thread
     async fn session_conn(&self) -> zbus::Result<&zbus::Connection> {
         self.0.session_conn.as_ref().map_err(|err| err.clone())
@@ -107,6 +119,12 @@ async fn init_session(state: &DBusState) -> zbus::Result<()> {
     )
     .await?;
     *state.0.ei_state.borrow_mut() = Some(ei_state);
+    let vo_state = virtual_output::VirtualOutputDbusState::new(
+        conn,
+        state.0.virtual_output_sender.clone(),
+    )
+    .await?;
+    *state.0.virtual_output_state.borrow_mut() = Some(vo_state);
     Ok(())
 }
 

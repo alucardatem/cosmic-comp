@@ -11,12 +11,44 @@ use crate::{
     },
 };
 
+/// Outputs powered off on purpose over D-Bus (SetOutputDpms false), e.g. xr-desktop's
+/// "disable physical displays". Input activity and idle resume must not wake these; only
+/// SetOutputDpms true does. (Powering off instead of disabling avoids a modeset, which hung
+/// a DisplayLink dock on 2026-12-02.)
+static HELD_OFF: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub fn set_held_off(name: &str, off: bool) {
+    let mut held = HELD_OFF.lock().unwrap();
+    held.retain(|n| n != name);
+    if off {
+        held.push(name.to_string());
+    }
+}
+
+pub fn is_held_off(output: &Output) -> bool {
+    HELD_OFF.lock().unwrap().iter().any(|n| *n == output.name())
+}
+
 pub fn set_all_surfaces_dpms_on(state: &mut State) {
     let mut changed = false;
     for surface in kms_surfaces(state) {
+        if is_held_off(&surface.output) {
+            continue;
+        }
         if !surface.get_dpms() {
             surface.set_dpms(true);
             changed = true;
+        }
+    }
+    if let BackendData::Kms(kms_state) = &mut state.backend {
+        for vo in kms_state.virtual_outputs.values_mut() {
+            if is_held_off(&vo.output) {
+                continue;
+            }
+            if !vo.get_dpms() {
+                vo.set_dpms(true);
+                changed = true;
+            }
         }
     }
 
@@ -69,13 +101,31 @@ impl OutputPowerHandler for State {
     }
 
     fn get_dpms(&mut self, output: &Output) -> Option<bool> {
-        let surface = primary_kms_surface_for_output(self, output)?;
-        Some(surface.get_dpms())
+        if let Some(surface) = primary_kms_surface_for_output(self, output) {
+            return Some(surface.get_dpms());
+        }
+        if let BackendData::Kms(kms_state) = &self.backend {
+            if let Some(vo) = kms_state
+                .virtual_outputs
+                .values()
+                .find(|v| v.output == *output)
+            {
+                return Some(vo.get_dpms());
+            }
+        }
+        None
     }
 
     fn set_dpms(&mut self, output: &Output, on: bool) {
         for surface in kms_surfaces_for_output(self, output) {
             surface.set_dpms(on);
+        }
+        if let BackendData::Kms(kms_state) = &mut self.backend {
+            for vo in kms_state.virtual_outputs.values_mut().filter(|v| {
+                v.output == *output || v.output.mirroring().as_ref() == Some(output)
+            }) {
+                vo.set_dpms(on);
+            }
         }
     }
 }

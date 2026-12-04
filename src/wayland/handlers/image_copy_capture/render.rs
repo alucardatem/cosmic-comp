@@ -83,7 +83,7 @@ pub struct PendingImageCopyData {
     pub sync: SyncPoint,
     // Hold reference so `wl_buffer` isn't released and sync point isn't signaled
     // until image copy completes.
-    _buffers: Vec<smithay::backend::renderer::utils::Buffer>,
+    pub _buffers: Vec<smithay::backend::renderer::utils::Buffer>,
 }
 
 impl PendingImageCopyData {

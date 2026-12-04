@@ -169,7 +169,10 @@ where
                             return;
                         }
                     };
-                    state.set_dpms(&output, on);
+                    // Held off over D-Bus (xr-desktop): the idle daemon must not wake it.
+                    if !(on && crate::wayland::handlers::output_power::is_held_off(&output)) {
+                        state.set_dpms(&output, on);
+                    }
                     if let Some(on) = state.get_dpms(&output) {
                         let mode = output_power_mode(on);
                         for (output_power, old_mode) in

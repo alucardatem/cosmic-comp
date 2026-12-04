@@ -63,15 +63,19 @@ mod device;
 mod drm_helpers;
 pub mod render;
 mod surface;
+pub mod virtual_output;
 use device::*;
 pub(crate) use surface::Surface;
 pub use surface::Timings;
+pub(crate) use virtual_output::VirtualOutput;
 
-use super::render::{CLEAR_COLOR, CursorMode, output_elements};
+use super::render::{CLEAR_COLOR, CursorMode, init_shaders, output_elements};
 
 #[derive(Debug)]
 pub struct KmsState {
     pub drm_devices: IndexMap<DrmNode, Device>,
+    pub virtual_outputs: IndexMap<String, VirtualOutput>,
+    pub(crate) next_virtual_id: u32,
     pub input_devices: HashMap<String, input::Device>,
     pub primary_node: Arc<RwLock<Option<DrmNode>>>,
     // Mesa llvmpipe renderer, if supported and there are no render nodes
@@ -87,6 +91,7 @@ pub struct KmsState {
 
 pub struct KmsGuard<'a> {
     pub drm_devices: IndexMap<DrmNode, LockedDevice<'a>>,
+    pub virtual_outputs: &'a mut IndexMap<String, VirtualOutput>,
     pub primary_node: Arc<RwLock<Option<DrmNode>>>,
     api: &'a mut GpuManager<GbmGlowBackend<DrmDeviceFd>>,
     session: &'a LibSeatSession,
@@ -131,6 +136,8 @@ pub fn init_backend(
     // finish backend initialization
     state.backend = BackendData::Kms(KmsState {
         drm_devices: IndexMap::new(),
+        virtual_outputs: IndexMap::new(),
+        next_virtual_id: 0,
         input_devices: HashMap::new(),
         primary_node: Arc::new(RwLock::new(None)),
         software_renderer: None,
@@ -215,6 +222,30 @@ pub fn init_backend(
         warn!("Failed to determine primary gpu: {}", err);
     }
     state.update_default_feedback();
+
+    // Spawn virtual outputs requested via COSMIC_VIRTUAL_OUTPUTS, or an automatic
+    // headless fallback output when no physical monitors are connected.
+    if let Ok(spec) = std::env::var("COSMIC_VIRTUAL_OUTPUTS") {
+        for (name, w, h, refresh_mhz) in virtual_output::parse_virtual_outputs_spec(&spec) {
+            match state.create_virtual_output_unconfigured(name, w, h, refresh_mhz) {
+                Ok(output) => outputs.push(output),
+                Err(err) => warn!(?err, "Failed to create configured virtual output"),
+            }
+        }
+    }
+    if outputs.is_empty() {
+        let (name, w, h, refresh_mhz) = virtual_output::default_headless_spec();
+        info!(
+            "No physical displays detected; creating headless fallback virtual output {}x{}@{}Hz",
+            w,
+            h,
+            refresh_mhz / 1000
+        );
+        match state.create_virtual_output_unconfigured(name, w, h, refresh_mhz) {
+            Ok(output) => outputs.push(output),
+            Err(err) => warn!(?err, "Failed to create headless fallback virtual output"),
+        }
+    }
 
     if let Err(err) = state.refresh_output_config() {
         info!(
@@ -361,7 +392,10 @@ fn software_renderer() -> anyhow::Result<GlowRenderer> {
         .ok_or_else(|| anyhow::anyhow!("no EGL device found with `EGL_MESA_device_software`"))?;
     let display = unsafe { EGLDisplay::new(device)? };
     let context = EGLContext::new(&display)?;
-    unsafe { Ok(GlowRenderer::new(context)?) }
+    let mut renderer = unsafe { GlowRenderer::new(context)? };
+    init_shaders(std::borrow::BorrowMut::borrow_mut(&mut renderer))
+        .context("Failed to compile shaders for software renderer")?;
+    Ok(renderer)
 }
 
 fn init_udev(
@@ -437,6 +471,9 @@ impl State {
             if let Some(lease_state) = device.inner.leasing_global.as_mut() {
                 lease_state.resume::<State>();
             }
+        }
+        for vo in backend.virtual_outputs.values_mut() {
+            vo.resume();
         }
 
         // update state and schedule new render,
@@ -521,6 +558,9 @@ impl State {
                 surface.suspend();
             }
             device.drm.pause();
+        }
+        for vo in backend.virtual_outputs.values_mut() {
+            vo.pause();
         }
     }
 
@@ -791,14 +831,27 @@ impl KmsState {
         {
             surface.schedule_render();
         }
+        for vo in self
+            .virtual_outputs
+            .values_mut()
+            .filter(|v| v.output == *output || v.output.mirroring().is_some_and(|o| &o == output))
+        {
+            vo.schedule_render();
+        }
     }
 
     pub fn target_node_for_output(&self, output: &Output) -> Option<DrmNode> {
         self.drm_devices
             .values()
             .find(|dev| dev.inner.surfaces.values().any(|s| s.output == *output))
-            .map(|dev| &dev.inner.render_node)
-            .copied()
+            .map(|dev| dev.inner.render_node)
+            .or_else(|| {
+                self.virtual_outputs
+                    .values()
+                    .any(|v| v.output == *output)
+                    .then(|| *self.primary_node.read().unwrap())
+                    .flatten()
+            })
     }
 
     pub fn update_screen_filter(&mut self, screen_filter: &ScreenFilter) -> Result<()> {
@@ -806,6 +859,9 @@ impl KmsState {
             for surface in device.inner.surfaces.values_mut() {
                 surface.set_screen_filter(screen_filter.clone());
             }
+        }
+        for vo in self.virtual_outputs.values_mut() {
+            vo.set_screen_filter(screen_filter.clone());
         }
 
         // We don't expect this to fail in a meaningful way.
@@ -878,6 +934,7 @@ impl KmsState {
                 .iter_mut()
                 .map(|(node, device)| (*node, device.lock()))
                 .collect(),
+            virtual_outputs: &mut self.virtual_outputs,
             primary_node: self.primary_node.clone(),
             api: &mut self.api,
             session: &self.session,
@@ -894,6 +951,13 @@ impl KmsGuard<'_> {
             .filter(|s| s.output == *output || s.output.mirroring().is_some_and(|o| &o == output))
         {
             surface.schedule_render();
+        }
+        for vo in self
+            .virtual_outputs
+            .values_mut()
+            .filter(|v| v.output == *output || v.output.mirroring().is_some_and(|o| &o == output))
+        {
+            vo.schedule_render();
         }
     }
 
@@ -950,6 +1014,7 @@ impl KmsGuard<'_> {
                     })
                     .map(|(_, output)| output.clone())
             })
+            .chain(self.virtual_outputs.values().map(|vo| vo.output.clone()))
             .collect()
     }
 
@@ -1345,6 +1410,11 @@ impl KmsGuard<'_> {
                     warn!(?err, "Failed to restore modifiers");
                 }
             }
+        }
+
+        // Validate and apply virtual output configuration
+        for vo in self.virtual_outputs.values_mut() {
+            vo.apply_config(test_only)?;
         }
 
         // we need to handle mirroring, after all outputs have been enabled
