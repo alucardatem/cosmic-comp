@@ -23,6 +23,7 @@
 
 use std::{
     cell::RefCell,
+    sync::Mutex,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -48,7 +49,7 @@ use smithay::{
         },
         wayland_protocols::wp::presentation_time::server::wp_presentation_feedback,
     },
-    utils::{Rectangle, Size, Transform},
+    utils::{Physical, Rectangle, Size, Transform},
     wayland::{
         dmabuf::get_dmabuf,
         image_copy_capture::{CaptureFailureReason, Frame as ImageCopyFrame, SessionRef},
@@ -71,7 +72,7 @@ use crate::{
     shell::{CosmicMappedRenderElement, WorkspaceRenderElement},
     state::{BackendData, Common, State},
     utils::prelude::OutputExt,
-    wayland::handlers::image_copy_capture::{FrameHolder, submit_buffer},
+    wayland::handlers::image_copy_capture::{FrameHolder, SessionHolder, submit_buffer},
 };
 
 /// Marker stored in an `Output`'s user data to tell software-only outputs apart from
@@ -352,6 +353,84 @@ impl VirtualOutputState {
     }
 }
 
+/// What a capture session has not been sent yet.
+///
+/// The damage of a render belongs to the output, not to the sessions that happen
+/// to be waiting for a frame at that moment. A session that has never received a
+/// frame, or that had none pending when the screen changed, still needs those
+/// pixels: answering it with the render's own damage hands it a success with an
+/// untouched buffer. Physical outputs avoid this with a damage tracker per session
+/// (`take_screencopy_frames` in the KMS backend); a virtual output already knows
+/// the damage of every render, so it only has to remember it per session.
+enum PendingCaptureDamage {
+    Full,
+    Rects(Vec<Rectangle<i32, Physical>>),
+}
+
+type CaptureDamageData = Mutex<PendingCaptureDamage>;
+
+/// Past this many rectangles, a session's pending damage collapses to the whole
+/// output: the copy is a full-buffer one anyway, so precision buys nothing.
+const MAX_PENDING_DAMAGE_RECTS: usize = 32;
+
+/// A new session starts with full damage: it has no pixels yet.
+fn pending_capture_damage(session: &SessionRef) -> &CaptureDamageData {
+    session
+        .user_data()
+        .insert_if_missing_threadsafe(|| Mutex::new(PendingCaptureDamage::Full));
+    session.user_data().get::<CaptureDamageData>().unwrap()
+}
+
+/// Add one render's damage to every capture session of `output`, waiting or not.
+///
+/// `cursor_mode` is the mode that render used. A session that wants cursors cannot
+/// trust the damage of a render drawn without them (a cursor move leaves none), so
+/// it falls back to full damage.
+fn accumulate_capture_damage(
+    output: &Output,
+    damage: &[Rectangle<i32, Physical>],
+    cursor_mode: CursorMode,
+) {
+    for session in output.sessions() {
+        let mut pending = pending_capture_damage(&session).lock().unwrap();
+        let cursor_unknown = session.draw_cursor() && !matches!(cursor_mode, CursorMode::All);
+        let overflow = match &mut *pending {
+            PendingCaptureDamage::Full => false,
+            PendingCaptureDamage::Rects(rects) => {
+                rects.extend_from_slice(damage);
+                rects.len() > MAX_PENDING_DAMAGE_RECTS
+            }
+        };
+        if cursor_unknown || overflow {
+            *pending = PendingCaptureDamage::Full;
+        }
+    }
+}
+
+/// Damage to report for `frame`, emptying its session's pending damage.
+/// `None` means the client's buffer is already up to date.
+fn take_capture_damage(
+    session: &SessionRef,
+    frame: &ImageCopyFrame,
+    full: Rectangle<i32, Physical>,
+    force_full: bool,
+) -> Option<Vec<Rectangle<i32, Physical>>> {
+    let pending = std::mem::replace(
+        &mut *pending_capture_damage(session).lock().unwrap(),
+        PendingCaptureDamage::Rects(Vec::new()),
+    );
+    // Client damage marks parts of its buffer as stale, e.g. a buffer from a pool
+    // that last held an older frame. The copy covers the whole buffer anyway.
+    if force_full || !frame.damage().is_empty() {
+        return Some(vec![full]);
+    }
+    match pending {
+        PendingCaptureDamage::Full => Some(vec![full]),
+        PendingCaptureDamage::Rects(rects) if rects.is_empty() => None,
+        PendingCaptureDamage::Rects(rects) => Some(rects),
+    }
+}
+
 /// Render one virtual frame offscreen, serve pending SHM capture frames from it,
 /// then discard it. Frame callbacks and presentation feedback still flow, so
 /// clients throttle against the virtual refresh rate.
@@ -497,32 +576,33 @@ where
     } = result?;
     std::mem::drop(fb);
 
-    if !primary {
-        // A second pass repeats the same content with the other cursor setting;
-        // reporting frame callbacks or presentation feedback twice would lie to
-        // clients about how often the output actually turned over.
-        std::mem::drop(states);
-        return Ok(false);
-    }
-
-    common.send_frames(&output, None);
-    common.update_primary_output(&output, &states);
-    common.send_dmabuf_feedback(&output, &states, |_| None);
-    let had_damage = damage.is_some();
-    if had_damage {
-        let mut output_presentation_feedback = common
-            .shell
-            .read()
-            .take_presentation_feedback(&output, &states);
-        output_presentation_feedback.presented(
-            common.clock.now(),
-            output
-                .current_mode()
-                .map(|mode| Refresh::Fixed(Duration::from_secs_f64(1000.0 / mode.refresh as f64)))
-                .unwrap_or(Refresh::Unknown),
-            0,
-            wp_presentation_feedback::Kind::Vsync,
-        );
+    // A second pass repeats the same content with the other cursor setting;
+    // reporting frame callbacks or presentation feedback twice would lie to
+    // clients about how often the output actually turned over. It still serves
+    // its own frames below.
+    let had_damage = primary && damage.is_some();
+    if primary {
+        common.send_frames(&output, None);
+        common.update_primary_output(&output, &states);
+        common.send_dmabuf_feedback(&output, &states, |_| None);
+        if had_damage {
+            let mut output_presentation_feedback = common
+                .shell
+                .read()
+                .take_presentation_feedback(&output, &states);
+            output_presentation_feedback.presented(
+                common.clock.now(),
+                output
+                    .current_mode()
+                    .map(|mode| {
+                        Refresh::Fixed(Duration::from_secs_f64(1000.0 / mode.refresh as f64))
+                    })
+                    .unwrap_or(Refresh::Unknown),
+                0,
+                wp_presentation_feedback::Kind::Vsync,
+            );
+        }
+        accumulate_capture_damage(&output, damage.map_or(&[], |v| v.as_slice()), cursor_mode);
     }
     std::mem::drop(states);
 
@@ -541,12 +621,16 @@ where
     let transform = output.current_transform();
     let expected_size = mode.size.to_logical(1).to_buffer(1, Transform::Normal);
     let blit_rect = Rectangle::from_size(Size::from((expected_size.w, expected_size.h)));
-    for (_session, frame) in frames {
+    let full_damage = Rectangle::from_size(transform.transform_size(mode.size));
+    for (session, frame) in frames {
         let buffer = frame.buffer();
         if buffer_dimensions(&buffer) != Some(expected_size) {
             frame.fail(CaptureFailureReason::BufferConstraints);
             continue;
         }
+
+        // A second pass redraws in full, so its frames are full damage too.
+        let frame_damage = take_capture_damage(&session, &frame, full_damage, !primary);
 
         let result = match buffer_type(&buffer) {
             Some(BufferType::Dma) => {
@@ -578,7 +662,7 @@ where
                     &mut *renderer,
                     None,
                     transform,
-                    damage.map(|v| v.as_slice()),
+                    frame_damage.as_deref(),
                     sync.clone(),
                     Vec::new(),
                 )
@@ -593,7 +677,7 @@ where
                     &mut *renderer,
                     Some(&mut src),
                     transform,
-                    damage.map(|v| v.as_slice()),
+                    frame_damage.as_deref(),
                     sync.clone(),
                     Vec::new(),
                 )
@@ -616,7 +700,7 @@ where
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or(Duration::ZERO),
             ),
-            Ok(None) => {} // success already sent (no damage: client keeps its frame),
+            Ok(None) => {} // success already sent: this session's buffer is current
             Err(err) => warn!(?err, "Virtual output capture blit failed"),
         }
     }
